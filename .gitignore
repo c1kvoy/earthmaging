@@ -1,0 +1,8 @@
+/bin/
+/demo-logs/
+.env
+
+# Local tooling
+/.claude/
+/.code-review-graph/
+.DS_Store

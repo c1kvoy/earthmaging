@@ -1,0 +1,148 @@
+name: earthimaging
+
+# образ собирается один раз (у api), processor и loadgen переиспользуют его
+x-go-image: &go-image
+  image: earthimaging:latest
+  pull_policy: never
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: earth
+      POSTGRES_PASSWORD: earth
+      POSTGRES_DB: earthimaging
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U earth -d earthimaging"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    ports:
+      - "15672:15672" # management UI (guest/guest)
+    volumes:
+      - ./deploy/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - rabbitdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  api:
+    image: earthimaging:latest
+    build: .
+    command: ["/app/api"]
+    environment:
+      HTTP_PORT: "8080"
+      DB_DSN: postgres://earth:earth@postgres:5432/earthimaging?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me-please-32-bytes}
+      JWT_TTL: 24h
+      AMQP_URL: amqp://guest:guest@rabbitmq:5672/
+      LOG_LEVEL: info
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  processor:
+    <<: *go-image
+    command: ["/app/processor"]
+    environment:
+      AMQP_URL: amqp://guest:guest@rabbitmq:5672/
+      METRICS_PORT: "9100"
+      PROCESSOR_PREFETCH: ${PROCESSOR_PREFETCH:-100}
+      STEP_MIN: 2s
+      STEP_MAX: 5s
+      FAIL_PROBABILITY: "0.1"
+      LOG_LEVEL: info
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.5.7
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./deploy/loki/loki.yml:/etc/loki/loki.yml:ro
+      - lokidata:/loki
+    restart: unless-stopped
+
+  alloy:
+    # собирает stdout всех контейнеров проекта и отправляет в Loki
+    image: grafana/alloy:v1.10.0
+    command: ["run", "--server.http.listen-addr=0.0.0.0:12345", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./deploy/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      # локальный стенд для демонстрации: вход без логина, с доступом к Explore
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/earthimaging.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+    restart: unless-stopped
+
+  loadgen:
+    <<: *go-image
+    profiles: ["load"]
+    command:
+      - /app/loadgen
+      - -target=http://api:8080
+      - -users=${LOAD_USERS:-50}
+      - -rps=${LOAD_RPS:-50}
+      - -duration=${LOAD_DURATION:-120s}
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  pgdata:
+  rabbitdata:
+  lokidata:
